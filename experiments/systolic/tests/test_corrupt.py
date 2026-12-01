@@ -1,5 +1,5 @@
 """Property tests for `_corrupt`: forcing one bit of every float32 element
-to a stuck value via a same-width unsigned-int view.
+to a stuck value via a same-width int view.
 """
 
 import pytest

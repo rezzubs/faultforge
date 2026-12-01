@@ -22,11 +22,13 @@ def _corrupt(tensor: Tensor, stuck_at: StuckAtKind, bit_index: int) -> Tensor:
     if tensor.dtype != torch.float32:
         raise ValueError(f"corrupt() only supports float32, got {tensor.dtype}")
 
-    # An unsigned view means `1 << bit_index` (up to bit 31) is always
-    # representable directly, unlike a signed int32 view where it would
-    # overflow the sign bit.
-    view = tensor.view(torch.uint32)
-    mask = 1 << bit_index
+    # A signed view, because CUDA doesn't implement bitwise ops on uint32.
+    view = tensor.view(torch.int32)
+    # Shifted as an int32, so bit 31 lands on the sign bit. A Python int has no
+    # width, so `1 << 31` would be 2**31, which isn't an int32 value. The mask
+    # stays on the CPU: a 0-dim CPU tensor acts as a scalar on any device, so
+    # there's no copy to the device.
+    mask = torch.tensor(1, dtype=torch.int32) << bit_index
     match stuck_at:
         case StuckAtKind.One:
             corrupted = view | mask
