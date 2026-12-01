@@ -2,9 +2,17 @@
 (`crates/systolic/src/fault/register_lift.rs`). See `docs/fault-lifting.md`
 for the theory behind each recipe.
 
-Each arm follows the same recipe as the Rust one. Parts that share a range
-of activation rows are applied together, since every torch call has a fixed
-overhead that adds up when a lift has one part per output row.
+There is one function per kind of lifted fault, each following the recipe of
+the Rust arm for that kind. They give a result equivalent to running the fault
+through the literal systolic array (`SimulatedEvaluator`), without simulating
+the array.
+
+The matmul may be a stack of matmuls, with one leading dimension on both
+operands. The fault applies to each of them.
+
+Parts that share a range of activation rows are applied together, since every
+torch call has a fixed overhead that adds up when a lift has one part per
+output row.
 """
 
 lazy from collections.abc import Iterable
@@ -102,28 +110,48 @@ def _index(rows: Iterable[int], like: Tensor) -> Tensor:
     return torch.tensor(list(rows), dtype=torch.long, device=like.device)
 
 
-def _weight_fault_matmul(
+def weight_fault_mask(
+    lifted: LiftedFault.Weight,
+    out_features: int,
+    in_features: int,
+    device: torch.device,
+) -> Tensor:
+    """Which weights `lifted` corrupts, as a bool `(out_features, in_features)`."""
+    mask = torch.zeros(out_features, in_features, dtype=torch.bool)
+    for group in _group_rows(lifted.parts):
+        rows = torch.tensor(group.output_rows, dtype=torch.long)
+        mask[rows, group.activation_start : group.activation_end] = True
+    # Built on the CPU and copied once, since every copy to a GPU waits for it
+    # to finish its queued work.
+    return mask.to(device)
+
+
+def weight_fault_matmul(
     weights: Tensor,
     activations: Tensor,
     fault: Fault.Register,
-    lifted: LiftedFault.Weight,
+    mask: Tensor,
 ) -> Tensor:
-    weights = weights.clone()
-    for group in _group_rows(lifted.parts):
-        rows = _index(group.output_rows, weights)
-        columns = slice(group.activation_start, group.activation_end)
-        weights[..., rows, columns] = _corrupt(
-            weights[..., rows, columns], fault.stuck_at, fault.bit_index
-        )
-    return matmul_in_torch_layout(weights, activations)
+    """`weights @ activations` with the weights in `mask` corrupted by `fault`.
+
+    `mask` comes from `weight_fault_mask`. A stack of matmuls uses the same
+    mask for each of them.
+    """
+    # Each weight is in at most one of the lift's parts, so corrupting every
+    # masked weight once is the same as applying the parts one by one.
+    corrupted = torch.where(
+        mask, _corrupt(weights, fault.stuck_at, fault.bit_index), weights
+    )
+    return matmul_in_torch_layout(corrupted, activations)
 
 
-def _activation_fault_matmul(
+def activation_fault_matmul(
     weights: Tensor,
     activations: Tensor,
     fault: Fault.Register,
     lifted: LiftedFault.Activation,
 ) -> Tensor:
+    """`weights @ activations` with the activation fault `lifted` applied."""
     output = matmul_in_torch_layout(weights, activations)
 
     activations_faulty = activations.clone()
@@ -139,12 +167,13 @@ def _activation_fault_matmul(
     return output
 
 
-def _accumulator_fault_matmul(
+def accumulator_fault_matmul(
     weights: Tensor,
     activations: Tensor,
     fault: Fault.Register,
     lifted: LiftedFault.Accumulator,
 ) -> Tensor:
+    """`weights @ activations` with the accumulator fault `lifted` applied."""
     output = matmul_in_torch_layout(weights, activations)
     groups = _group_rows(lifted.parts)
 
@@ -179,28 +208,3 @@ def _accumulator_fault_matmul(
 
     output[..., affected_index, :] = affected
     return output
-
-
-def apply_lifted_register_fault(
-    lifted: LiftedFault, fault: Fault, weights: Tensor, activations: Tensor
-) -> Tensor:
-    """Apply a lifted register fault to a matmul.
-
-    The matmul may be a stack of matmuls, with one leading dimension on both
-    operands. The fault applies to each of them.
-
-    Produces a result equivalent to running the same fault through the
-    literal systolic array (`SimulatedEvaluator`), without simulating the
-    array.
-    """
-    if not isinstance(fault, Fault.Register):
-        raise TypeError(f"unsupported fault kind: {type(fault)!r}")
-
-    if isinstance(lifted, LiftedFault.Weight):
-        return _weight_fault_matmul(weights, activations, fault, lifted)
-    elif isinstance(lifted, LiftedFault.Activation):
-        return _activation_fault_matmul(weights, activations, fault, lifted)
-    elif isinstance(lifted, LiftedFault.Accumulator):
-        return _accumulator_fault_matmul(weights, activations, fault, lifted)
-    else:
-        raise TypeError(f"unsupported lifted fault kind: {type(lifted)!r}")

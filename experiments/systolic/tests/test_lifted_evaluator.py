@@ -13,6 +13,7 @@ from systolic import (
     Fault,
     Index2,
     LiftedEvaluator,
+    LiftedFault,
     PeRegisterKind,
     RegisterFaults,
     StuckAtKind,
@@ -123,3 +124,28 @@ def test_group_rows_keeps_consecutive_parts_with_the_same_range() -> None:
     ]
 
     assert groups == [([0, 1], 0, 2), ([0], 2, 4), ([2], 0, 2), ([2], 0, 2)]
+
+
+def test_weight_masks_are_kept_until_the_fault_changes() -> None:
+    evaluator = LiftedEvaluator(Array(2, 3))
+    matmul = ArrayMatmul(torch.ones(4, 5), torch.ones(5, 2))
+    first, second = (
+        Fault.Register(
+            target=Index2(x=x, y=0),
+            register=PeRegisterKind.Weight,
+            stuck_at=StuckAtKind.One,
+            bit_index=0,
+        )
+        for x in (0, 1)
+    )
+
+    def mask(fault: Fault) -> torch.Tensor:
+        lifted = evaluator.array.lift(matmul, fault)
+        assert isinstance(lifted, LiftedFault.Weight)
+        return evaluator._weight_mask(matmul, fault, lifted)
+
+    first_mask = mask(first)
+    assert mask(first) is first_mask
+    assert mask(second) is not first_mask
+    # Only the masks of the latest fault are kept.
+    assert mask(first) is not first_mask
