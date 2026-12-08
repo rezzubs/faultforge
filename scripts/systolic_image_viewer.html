@@ -1,0 +1,863 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Systolic fault images</title>
+<!--
+  Template for `systolic_image_viewer.py`, which fills in the data element
+  below. See that script's docstring for what the images are.
+-->
+<style>
+  :root {
+    /* A mid-dark surface, so both black (0) and white (1) cells stand out. */
+    --surface: #262626;
+    --surface-raised: #303030;
+    --border: #454545;
+    --text-primary: #efefef;
+    --text-secondary: #a0a0a0;
+    --accent: #6ea8f0;
+    --hatch: #8a8a8a;
+    font-family: system-ui, sans-serif;
+    font-size: 14px;
+    color: var(--text-primary);
+    background: var(--surface);
+  }
+  body { margin: 16px 24px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  .secondary { color: var(--text-secondary); }
+  details { margin: 4px 0 12px; }
+  details li { font-family: ui-monospace, monospace; font-size: 12px; }
+
+  .controls { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: flex-start; margin-bottom: 16px; }
+  .control-group { display: flex; flex-direction: column; gap: 4px; }
+  .control-label { font-size: 12px; color: var(--text-secondary); }
+  .button-row { display: flex; gap: 4px; flex-wrap: wrap; align-items: flex-end; }
+  button, select {
+    font: inherit; color: var(--text-primary); background: var(--surface-raised);
+    border: 1px solid var(--border); border-radius: 4px; padding: 3px 8px; cursor: pointer;
+  }
+  button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #111; }
+
+  .bit-groups { display: flex; gap: 10px; }
+  .bit-group { display: flex; flex-direction: column; gap: 2px; }
+  .bit-group-name { font-size: 11px; color: var(--text-secondary); }
+  .bit-button { width: 28px; padding: 3px 0 2px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  /* Fraction of the bit's runs that are recorded. */
+  .bit-coverage { display: block; height: 3px; margin: 2px 3px 0; background: var(--border); border-radius: 2px; overflow: hidden; }
+  .bit-coverage > span { display: block; height: 100%; background: var(--text-secondary); }
+  button[aria-pressed="true"] .bit-coverage > span { background: #111; }
+
+  .main { display: flex; gap: 32px; align-items: flex-start; flex-wrap: wrap; }
+  .grids { display: flex; gap: 24px; flex-wrap: wrap; }
+  .grid-title { margin: 0 0 4px; font-size: 13px; }
+  .legend { max-width: 600px; margin-top: 8px; display: flex; gap: 20px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--text-secondary); }
+  .legend svg { vertical-align: middle; }
+
+  .pinned { width: 440px; background: var(--surface-raised); border-radius: 6px; padding: 12px; }
+  .pinned table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; width: 100%; }
+  .pinned th, .pinned td { padding: 1px 6px; text-align: right; }
+  .pinned th { color: var(--text-secondary); font-weight: normal; }
+  .pinned tr.selected-bit td { background: #3d4a5c; }
+  .pinned td.masked { color: var(--text-secondary); }
+  .pinned td.missing { color: #666; }
+  .table-scroll { max-height: 360px; overflow-y: auto; margin-top: 8px; }
+
+  #tooltip {
+    position: fixed; pointer-events: none; display: none; z-index: 10;
+    background: #111; border: 1px solid var(--border); border-radius: 4px;
+    padding: 6px 8px; font-size: 12px; max-width: 360px; line-height: 1.4;
+  }
+  #tooltip .channel { margin-top: 4px; }
+  #tooltip .runs { color: var(--text-secondary); font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<script id="viewer-data" type="application/json">__VIEWER_DATA__</script>
+
+<h1 id="title"></h1>
+<div id="summary" class="secondary"></div>
+<details><summary class="secondary">Source files</summary><ul id="sources"></ul></details>
+
+<div class="controls">
+  <div class="control-group">
+    <span class="control-label">Bits (click selects one, shift-click a range, ctrl-click toggles; ←/→ step)</span>
+    <div class="bit-groups" id="bit-groups"></div>
+    <div class="button-row">
+      <button data-bit-preset="all">All</button>
+      <button data-bit-preset="sign">Sign</button>
+      <button data-bit-preset="exponent">Exponent</button>
+      <button data-bit-preset="mantissa">Mantissa</button>
+    </div>
+  </div>
+  <div class="control-group">
+    <span class="control-label">Stuck at</span>
+    <div class="button-row">
+      <button data-stuck-at="0">0</button>
+      <button data-stuck-at="1">1</button>
+    </div>
+    <label><input type="checkbox" id="split-control"> Side by side</label>
+  </div>
+  <div class="control-group">
+    <span class="control-label">Channel</span>
+    <div class="button-row" id="channel-controls"></div>
+  </div>
+  <div class="control-group">
+    <span class="control-label">Value</span>
+    <select id="value-control"></select>
+    <span class="control-label">Single channel colors</span>
+    <select id="colormap-control">
+      <option value="gray">Grayscale</option>
+      <option value="viridis">Viridis</option>
+    </select>
+  </div>
+</div>
+
+<div class="main">
+  <div>
+    <div class="grids" id="grids"></div>
+    <div class="legend" id="legend"></div>
+  </div>
+  <div class="pinned" id="pinned"></div>
+</div>
+<div id="tooltip"></div>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Data
+
+const DATA = JSON.parse(document.getElementById("viewer-data").textContent);
+const NROWS = DATA.nrows;
+const NCOLS = DATA.ncols;
+const CHANNEL_NAMES = DATA.channelNames;
+const CHANNEL_COUNT = CHANNEL_NAMES.length;
+const BITS_DESCENDING = Array.from({ length: DATA.dtypeBits }, (_, index) => DATA.dtypeBits - 1 - index);
+// The IEEE 754 float32 layout. The page only supports float32 for now.
+console.assert(DATA.dtypeBits === 32, "Expected float32 results");
+const BIT_GROUPS = [
+  { name: "sign", bits: [31] },
+  { name: "exponent", bits: range(30, 23) },
+  { name: "mantissa", bits: range(22, 0) },
+];
+
+const OUTCOMES = {
+  masked: "masked",
+  degraded: "degraded, below unigram",
+  unaware: "unigram or worse",
+  nonFinite: "non-finite",
+};
+
+/** Every run as an object, with the score parsed and classified. */
+const RUNS = DATA.runs.map((row) => {
+  const run = Object.fromEntries(DATA.runFields.map((field, index) => [field, row[index]]));
+  // Non-finite scores are stored as strings like "NaN" or "Infinity".
+  run.score = Number(run.score);
+  run.outcome = classifyOutcome(run.score);
+  return run;
+});
+
+/** `RUNS_BY_PIXEL[channel][row * NCOLS + col]` lists the runs of one channel pixel. */
+const RUNS_BY_PIXEL = Array.from({ length: CHANNEL_COUNT }, () =>
+  Array.from({ length: NROWS * NCOLS }, () => []));
+for (const run of RUNS) {
+  RUNS_BY_PIXEL[run.channel][run.row * NCOLS + run.col].push(run);
+}
+
+function range(from, to) {
+  const step = from <= to ? 1 : -1;
+  const values = [];
+  for (let value = from; value !== to + step; value += step) values.push(value);
+  return values;
+}
+
+function classifyOutcome(perplexity) {
+  if (!Number.isFinite(perplexity)) return "nonFinite";
+  if (perplexity >= DATA.unigramPerplexity) return "unaware";
+  if (Math.abs(perplexity / DATA.goldenPerplexity - 1) <= DATA.maskedTolerance) return "masked";
+  return "degraded";
+}
+
+/**
+ * Perplexity on a 0..1 scale: 0 at golden (or better), 1 at the unigram
+ * perplexity or worse, logarithmic in between. Non-finite counts as 1.
+ */
+function severity(perplexity) {
+  if (!Number.isFinite(perplexity)) return 1;
+  const fraction = Math.log(perplexity / DATA.goldenPerplexity)
+    / Math.log(DATA.unigramPerplexity / DATA.goldenPerplexity);
+  return Math.min(1, Math.max(0, fraction));
+}
+
+/** The inverse of `severity` for finite values, used for axis labels. */
+function perplexityAtSeverity(fraction) {
+  return DATA.goldenPerplexity * (DATA.unigramPerplexity / DATA.goldenPerplexity) ** fraction;
+}
+
+// ---------------------------------------------------------------------------
+// Pixel values
+//
+// Every value is on a fixed 0..1 scale, so the colors mean the same thing for
+// any selection.
+
+const VALUE_KINDS = {
+  unaware: {
+    label: "Unigram-or-worse rate",
+    description: "fraction of runs with perplexity ≥ unigram or non-finite",
+    ofRun: (run) => (run.outcome === "unaware" || run.outcome === "nonFinite" ? 1 : 0),
+  },
+  notMasked: {
+    label: "Not-masked rate",
+    description: `fraction of runs more than ${DATA.maskedTolerance * 100}% from golden`,
+    ofRun: (run) => (run.outcome === "masked" ? 0 : 1),
+  },
+  severity: {
+    label: "Mean severity",
+    description: "mean of log(perplexity / golden) / log(unigram / golden), clamped to 0..1",
+    ofRun: (run) => severity(run.score),
+  },
+  coverage: {
+    label: "Coverage",
+    description: "fraction of the selected images that have a run",
+    // Coverage isn't a mean over runs, see `summarizePixel`.
+    ofRun: null,
+  },
+};
+
+/**
+ * Pool one channel pixel over the selected images.
+ *
+ * `value` is null when no selected image has a run for the pixel, except for
+ * coverage, which is always defined.
+ */
+function summarizePixel(channel, row, col, bits, stuckAtValues, valueKind) {
+  const runs = RUNS_BY_PIXEL[channel][row * NCOLS + col]
+    .filter((run) => bits.has(run.bit) && stuckAtValues.includes(run.stuckAt));
+  const expected = bits.size * stuckAtValues.length;
+
+  let value;
+  if (valueKind === "coverage") {
+    value = expected === 0 ? 0 : runs.length / expected;
+  } else if (runs.length === 0) {
+    value = null;
+  } else {
+    const ofRun = VALUE_KINDS[valueKind].ofRun;
+    value = runs.reduce((sum, run) => sum + ofRun(run), 0) / runs.length;
+  }
+  return { channel, runs, expected, value };
+}
+
+// ---------------------------------------------------------------------------
+// State
+//
+// Everything the view depends on. It's mirrored in the URL hash, so a view can
+// be bookmarked or shared.
+
+const state = {
+  bits: new Set([31]),
+  stuckAtValues: [1],
+  split: false,
+  // "composite" or a channel index.
+  channelView: "composite",
+  valueKind: "unaware",
+  colormap: "gray",
+  // `{ row, col }` or null.
+  pinned: null,
+  // The last clicked bit, where a shift-click range starts.
+  bitAnchor: 31,
+};
+
+function stateToHash() {
+  const parameters = new URLSearchParams({
+    bits: [...state.bits].sort((a, b) => b - a).join(","),
+    stuck: state.stuckAtValues.join(","),
+    split: state.split ? "1" : "0",
+    channel: String(state.channelView),
+    value: state.valueKind,
+    colors: state.colormap,
+  });
+  if (state.pinned) parameters.set("pin", `${state.pinned.row},${state.pinned.col}`);
+  return parameters.toString();
+}
+
+/** Read the state from the URL hash. Unknown or invalid parts keep their defaults. */
+function loadStateFromHash() {
+  const parameters = new URLSearchParams(location.hash.slice(1));
+  const numbers = (key) => (parameters.get(key) || "").split(",").filter((part) => part !== "").map(Number);
+
+  const bits = numbers("bits").filter((bit) => BITS_DESCENDING.includes(bit));
+  if (bits.length > 0) state.bits = new Set(bits);
+  const stuckAtValues = numbers("stuck").filter((value) => value === 0 || value === 1);
+  if (parameters.has("stuck")) state.stuckAtValues = [...new Set(stuckAtValues)].sort();
+  state.split = parameters.get("split") === "1";
+  const channel = parameters.get("channel");
+  if (channel === "composite") state.channelView = "composite";
+  else if (channel !== null && CHANNEL_NAMES[Number(channel)] !== undefined) state.channelView = Number(channel);
+  if (parameters.get("value") in VALUE_KINDS) state.valueKind = parameters.get("value");
+  if (["gray", "viridis"].includes(parameters.get("colors"))) state.colormap = parameters.get("colors");
+  const [pinRow, pinCol] = numbers("pin");
+  if (pinRow >= 0 && pinRow < NROWS && pinCol >= 0 && pinCol < NCOLS) state.pinned = { row: pinRow, col: pinCol };
+}
+
+// ---------------------------------------------------------------------------
+// Colors
+
+const VIRIDIS_STOPS = ["#440154", "#472d7b", "#3b528b", "#2c728e", "#21918c", "#28ae80", "#5ec962", "#addc30", "#fde725"];
+
+function hexToRgb(hex) {
+  return [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16));
+}
+
+/** A single channel value (0..1) as a CSS color. */
+function singleChannelColor(value) {
+  if (state.colormap === "gray") {
+    const level = Math.round(value * 255);
+    return `rgb(${level},${level},${level})`;
+  }
+  const position = value * (VIRIDIS_STOPS.length - 1);
+  const lower = Math.floor(position);
+  const upper = Math.min(lower + 1, VIRIDIS_STOPS.length - 1);
+  const fraction = position - lower;
+  const [lowerRgb, upperRgb] = [hexToRgb(VIRIDIS_STOPS[lower]), hexToRgb(VIRIDIS_STOPS[upper])];
+  const mixed = lowerRgb.map((component, index) => Math.round(component + (upperRgb[index] - component) * fraction));
+  return `rgb(${mixed.join(",")})`;
+}
+
+/** One channel's share of the composite color: weight red, activation green, accumulator blue. */
+function compositeChannelColor(channel, value) {
+  const rgb = [0, 0, 0];
+  rgb[channel] = Math.round(value * 255);
+  return `rgb(${rgb.join(",")})`;
+}
+
+function compositeColor(values) {
+  return `rgb(${values.map((value) => Math.round(value * 255)).join(",")})`;
+}
+
+// Line colors for the pinned PE's profile chart. They echo the composite's
+// red, green and blue, so a channel keeps its identity across the page.
+const CHANNEL_LINE_COLORS = ["#e8615a", "#55c26a", "#5b9cf0"];
+
+// ---------------------------------------------------------------------------
+// Grid rendering
+
+const CELL_SIZE = Math.max(6, Math.floor(448 / Math.max(NROWS, NCOLS)));
+const CELL_GAP = CELL_SIZE >= 12 ? 2 : 1;
+// Space for the axis labels and dataflow annotations around the grid.
+const GRID_MARGIN = { top: 36, left: 52, right: 8, bottom: 8 };
+// The marginal bar strips to the right of and below the grid.
+const MARGINAL_SIZE = 48;
+const MARGINAL_OFFSET = 8;
+
+/** The SVG `<defs>` shared by every grid: the hatch for missing data. */
+const HATCH_DEFS = `
+  <defs>
+    <pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="5" stroke="var(--hatch)" stroke-width="1.5"/>
+    </pattern>
+  </defs>`;
+
+/** The channels the current view shows. */
+function visibleChannels() {
+  return state.channelView === "composite" ? range(0, CHANNEL_COUNT - 1) : [state.channelView];
+}
+
+/**
+ * Summaries of every visible channel pixel for one grid:
+ * `summaries[row][col][index into visibleChannels()]`.
+ */
+function summarizeGrid(stuckAtValues) {
+  const channels = visibleChannels();
+  return range(0, NROWS - 1).map((row) => range(0, NCOLS - 1).map((col) =>
+    channels.map((channel) => summarizePixel(channel, row, col, state.bits, stuckAtValues, state.valueKind))));
+}
+
+/**
+ * One pixel's shapes.
+ *
+ * - All channels have a value: one solid cell.
+ * - Some channels have no value (composite only): one stripe per channel,
+ *   with the missing stripes hatched.
+ * - No channel has a value: a hatched cell.
+ *
+ * A pixel pooled from fewer runs than images selected gets a corner marker.
+ */
+function pixelShapes(pixelSummaries, x, y, size) {
+  const values = pixelSummaries.map((summary) => summary.value);
+  const shapes = [];
+
+  if (values.every((value) => value === null)) {
+    shapes.push(`<rect x="${x}" y="${y}" width="${size}" height="${size}" fill="url(#hatch)"/>`);
+  } else if (values.some((value) => value === null)) {
+    const stripeWidth = size / values.length;
+    values.forEach((value, index) => {
+      const fill = value === null ? "url(#hatch)" : compositeChannelColor(pixelSummaries[index].channel, value);
+      shapes.push(`<rect x="${x + index * stripeWidth}" y="${y}" width="${stripeWidth}" height="${size}" fill="${fill}"/>`);
+    });
+  } else {
+    const fill = values.length === 1 ? singleChannelColor(values[0]) : compositeColor(values);
+    shapes.push(`<rect x="${x}" y="${y}" width="${size}" height="${size}" fill="${fill}"/>`);
+  }
+
+  // Coverage is already the value, so the marker would only repeat it.
+  const incomplete = state.valueKind !== "coverage"
+    && pixelSummaries.some((summary) => summary.runs.length > 0 && summary.runs.length < summary.expected);
+  if (incomplete) {
+    const marker = Math.max(4, size * 0.35);
+    shapes.push(`<path d="M${x + size - marker},${y} h${marker} v${marker} z" fill="#fff" stroke="#000" stroke-width="0.75"/>`);
+  }
+  return shapes.join("");
+}
+
+/** Mean of the non-null values, or null. */
+function meanOfValues(values) {
+  const present = values.filter((value) => value !== null);
+  return present.length === 0 ? null : present.reduce((sum, value) => sum + value, 0) / present.length;
+}
+
+/**
+ * Bars for one row's or column's mean value per visible channel.
+ * `start` is the position along the grid, `base` where the bars start across it.
+ */
+function marginalBars(meansPerChannel, start, base, horizontal) {
+  const channels = visibleChannels();
+  const thickness = (CELL_SIZE - CELL_GAP) / channels.length;
+  return meansPerChannel.map((mean, index) => {
+    if (mean === null) return "";
+    const length = Math.max(1, mean * MARGINAL_SIZE);
+    const color = channels.length === 1 ? "var(--text-secondary)" : CHANNEL_LINE_COLORS[channels[index]];
+    const along = start + index * thickness;
+    const title = `<title>${CHANNEL_NAMES[channels[index]]}: mean ${mean.toFixed(3)}</title>`;
+    return horizontal
+      ? `<rect x="${base}" y="${along}" width="${length}" height="${thickness}" fill="${color}">${title}</rect>`
+      : `<rect x="${along}" y="${base}" width="${thickness}" height="${length}" fill="${color}">${title}</rect>`;
+  }).join("");
+}
+
+function axisLabelStep() {
+  return Math.ceil(16 / CELL_SIZE);
+}
+
+/** One grid as an SVG string. */
+function renderGrid(stuckAtValues) {
+  const summaries = summarizeGrid(stuckAtValues);
+  const gridWidth = NCOLS * CELL_SIZE;
+  const gridHeight = NROWS * CELL_SIZE;
+  const width = GRID_MARGIN.left + gridWidth + MARGINAL_OFFSET + MARGINAL_SIZE + GRID_MARGIN.right;
+  const height = GRID_MARGIN.top + gridHeight + MARGINAL_OFFSET + MARGINAL_SIZE + GRID_MARGIN.bottom + 16;
+  const parts = [HATCH_DEFS];
+  const left = GRID_MARGIN.left;
+  const top = GRID_MARGIN.top;
+  const pixelSize = CELL_SIZE - CELL_GAP;
+
+  // Dataflow, see `crates/systolic/src/array.rs`.
+  parts.push(`<text x="${left}" y="12" font-size="11" fill="var(--text-secondary)">weights load ↓ from the top · partial sums flow ↓</text>`);
+  parts.push(`<text x="${left - 40}" y="${top + gridHeight / 2}" font-size="11" fill="var(--text-secondary)" transform="rotate(-90 ${left - 40} ${top + gridHeight / 2})" text-anchor="middle">activations → from the left</text>`);
+
+  const step = axisLabelStep();
+  for (let col = 0; col < NCOLS; col += step) {
+    parts.push(`<text x="${left + col * CELL_SIZE + pixelSize / 2}" y="${top - 6}" font-size="10" fill="var(--text-secondary)" text-anchor="middle">${col}</text>`);
+  }
+  for (let row = 0; row < NROWS; row += step) {
+    parts.push(`<text x="${left - 6}" y="${top + row * CELL_SIZE + pixelSize / 2 + 3}" font-size="10" fill="var(--text-secondary)" text-anchor="end">${row}</text>`);
+  }
+
+  for (let row = 0; row < NROWS; row++) {
+    for (let col = 0; col < NCOLS; col++) {
+      const x = left + col * CELL_SIZE;
+      const y = top + row * CELL_SIZE;
+      parts.push(pixelShapes(summaries[row][col], x, y, pixelSize));
+      // An invisible hit target over the whole cell, gap included, so the
+      // tooltip doesn't flicker between cells.
+      parts.push(`<rect class="hit" data-row="${row}" data-col="${col}" x="${x}" y="${y}" width="${CELL_SIZE}" height="${CELL_SIZE}" fill="transparent"/>`);
+    }
+  }
+
+  if (state.pinned) {
+    const { row, col } = state.pinned;
+    parts.push(`<rect x="${left + col * CELL_SIZE - 1.5}" y="${top + row * CELL_SIZE - 1.5}" width="${pixelSize + 3}" height="${pixelSize + 3}" fill="none" stroke="var(--accent)" stroke-width="2" pointer-events="none"/>`);
+  }
+
+  // Marginals: the mean of each row (right) and column (below) per channel.
+  const channelCount = visibleChannels().length;
+  const rightBase = left + gridWidth + MARGINAL_OFFSET;
+  for (let row = 0; row < NROWS; row++) {
+    const means = range(0, channelCount - 1).map((index) => meanOfValues(summaries[row].map((pixel) => pixel[index].value)));
+    parts.push(marginalBars(means, top + row * CELL_SIZE, rightBase, true));
+  }
+  const bottomBase = top + gridHeight + MARGINAL_OFFSET;
+  for (let col = 0; col < NCOLS; col++) {
+    const means = range(0, channelCount - 1).map((index) => meanOfValues(summaries.map((rowSummaries) => rowSummaries[col][index].value)));
+    parts.push(marginalBars(means, left + col * CELL_SIZE, bottomBase, false));
+  }
+  parts.push(`<text x="${left}" y="${bottomBase + MARGINAL_SIZE + 14}" font-size="11" fill="var(--text-secondary)">column means ↑ · row means → (bar length 0..1)</text>`);
+
+  return `<svg width="${width}" height="${height}" data-stuck-at="${stuckAtValues.join(",")}">${parts.join("")}</svg>`;
+}
+
+/** The stuck-at value sets to draw, one grid each. */
+function gridStuckAtSets() {
+  return state.split && state.stuckAtValues.length > 1
+    ? state.stuckAtValues.map((value) => [value])
+    : [state.stuckAtValues];
+}
+
+function describeBits(bits) {
+  const sorted = [...bits].sort((a, b) => b - a);
+  if (sorted.length === 0) return "no bits";
+  // Collapse consecutive bits into ranges like "30-23".
+  const ranges = [];
+  for (const bit of sorted) {
+    const last = ranges[ranges.length - 1];
+    if (last && last[1] === bit + 1) last[1] = bit;
+    else ranges.push([bit, bit]);
+  }
+  const text = ranges.map(([high, low]) => (high === low ? `${high}` : `${high}-${low}`)).join(", ");
+  return `${sorted.length === 1 ? "bit" : "bits"} ${text}`;
+}
+
+function describeStuckAt(stuckAtValues) {
+  return stuckAtValues.length === 0 ? "no stuck value" : `stuck at ${stuckAtValues.join(" and ")}`;
+}
+
+function renderGrids() {
+  const container = document.getElementById("grids");
+  container.innerHTML = gridStuckAtSets().map((stuckAtValues) => `
+    <div>
+      <div class="grid-title">${describeBits(state.bits)}, ${describeStuckAt(stuckAtValues)}</div>
+      ${renderGrid(stuckAtValues)}
+    </div>`).join("");
+}
+
+function renderLegend() {
+  const parts = [];
+  const description = VALUE_KINDS[state.valueKind].description;
+  if (state.channelView === "composite") {
+    const swatches = CHANNEL_NAMES.map((name, channel) =>
+      `<svg width="12" height="12"><rect width="12" height="12" fill="${compositeChannelColor(channel, 1)}"/></svg> ${name}`).join(", ");
+    parts.push(`<span>Composite: ${swatches}, each 0 (dark) to 1 (bright). Value: ${description}.</span>`);
+  } else {
+    const stops = range(0, 10).map((index) => `<stop offset="${index * 10}%" stop-color="${singleChannelColor(index / 10)}"/>`).join("");
+    parts.push(`<span>0 <svg width="120" height="12"><defs><linearGradient id="legend-gradient">${stops}</linearGradient></defs><rect width="120" height="12" fill="url(#legend-gradient)"/></svg> 1 &nbsp;${CHANNEL_NAMES[state.channelView]}: ${description}.</span>`);
+  }
+  parts.push(`<span><svg width="14" height="14">${HATCH_DEFS}<rect width="14" height="14" fill="url(#hatch)"/></svg> no runs</span>`);
+  parts.push(`<span><svg width="14" height="14"><rect width="14" height="14" fill="#777"/><path d="M8,0 h6 v6 z" fill="#fff" stroke="#000" stroke-width="0.75"/></svg> fewer runs than selected images</span>`);
+  document.getElementById("legend").innerHTML = parts.join("");
+}
+
+// ---------------------------------------------------------------------------
+// Tooltip
+
+function formatPerplexity(perplexity) {
+  if (Number.isNaN(perplexity)) return "NaN";
+  if (!Number.isFinite(perplexity)) return perplexity > 0 ? "∞" : "-∞";
+  return perplexity < 1e4 ? perplexity.toPrecision(4) : perplexity.toExponential(2);
+}
+
+function describeRun(run) {
+  return `bit ${run.bit} s${run.stuckAt}: PPL ${formatPerplexity(run.score)} (${OUTCOMES[run.outcome]})`;
+}
+
+/** The tooltip's text for one channel pixel. */
+function describePixel(summary) {
+  const lines = [`<b>${CHANNEL_NAMES[summary.channel]}</b>: ${summary.value === null ? "no runs" : summary.value.toFixed(3)}`
+    + ` <span class="secondary">(${summary.runs.length}/${summary.expected} runs)</span>`];
+  if (summary.runs.length > 0 && summary.runs.length <= 4) {
+    lines.push(...summary.runs.map((run) => `<div class="runs">${describeRun(run)}</div>`));
+  } else if (summary.runs.length > 4) {
+    const counts = Object.keys(OUTCOMES)
+      .map((outcome) => [outcome, summary.runs.filter((run) => run.outcome === outcome).length])
+      .filter(([, count]) => count > 0)
+      .map(([outcome, count]) => `${count} ${OUTCOMES[outcome]}`);
+    lines.push(`<div class="runs">${counts.join(" · ")}</div>`);
+  }
+  return `<div class="channel">${lines.join("")}</div>`;
+}
+
+function showTooltip(event, row, col, stuckAtValues) {
+  const tooltip = document.getElementById("tooltip");
+  const summaries = visibleChannels().map((channel) =>
+    summarizePixel(channel, row, col, state.bits, stuckAtValues, state.valueKind));
+  tooltip.innerHTML = `<b>PE row ${row}, column ${col}</b>`
+    + `<div class="secondary">${describeBits(state.bits)}, ${describeStuckAt(stuckAtValues)}; ${VALUE_KINDS[state.valueKind].label.toLowerCase()}</div>`
+    + summaries.map(describePixel).join("")
+    + `<div class="secondary" style="margin-top:4px">Click to pin.</div>`;
+  tooltip.style.display = "block";
+
+  // Keep it inside the viewport.
+  const offset = 14;
+  const { width, height } = tooltip.getBoundingClientRect();
+  const left = event.clientX + offset + width > innerWidth ? event.clientX - offset - width : event.clientX + offset;
+  const top = event.clientY + offset + height > innerHeight ? event.clientY - offset - height : event.clientY + offset;
+  tooltip.style.left = `${Math.max(0, left)}px`;
+  tooltip.style.top = `${Math.max(0, top)}px`;
+}
+
+function hideTooltip() {
+  document.getElementById("tooltip").style.display = "none";
+}
+
+// ---------------------------------------------------------------------------
+// Pinned PE: every run of one PE, across all bits
+
+/** `runs[channel]["bit,stuckAt"]` of one PE. */
+function pinnedRuns(row, col) {
+  return range(0, CHANNEL_COUNT - 1).map((channel) => new Map(
+    RUNS_BY_PIXEL[channel][row * NCOLS + col].map((run) => [`${run.bit},${run.stuckAt}`, run])));
+}
+
+// Non-finite runs are drawn on their own row above severity 1.
+const NON_FINITE_ROW = 1.15;
+
+/** Severity against bit index, one line per channel and stuck value. */
+function renderProfileChart(runsByChannel) {
+  const width = 416;
+  const height = 210;
+  const margin = { top: 10, right: 8, bottom: 28, left: 64 };
+  const plotWidth = width - margin.left - margin.right;
+  const plotHeight = height - margin.top - margin.bottom;
+  const bitStep = plotWidth / BITS_DESCENDING.length;
+  const xOfBit = (bit) => margin.left + (DATA.dtypeBits - 1 - bit) * bitStep + bitStep / 2;
+  const yOf = (rowValue) => margin.top + plotHeight * (1 - rowValue / NON_FINITE_ROW);
+  const yOfRun = (run) => yOf(Number.isFinite(run.score) ? severity(run.score) : NON_FINITE_ROW);
+  const parts = [];
+
+  // Selected bits as a background band.
+  for (const bit of state.bits) {
+    parts.push(`<rect x="${xOfBit(bit) - bitStep / 2}" y="${margin.top}" width="${bitStep}" height="${plotHeight}" fill="#3d4a5c"/>`);
+  }
+
+  // Severity ticks labeled with the perplexity they stand for.
+  for (const fraction of [0, 0.25, 0.5, 0.75, 1]) {
+    const y = yOf(fraction);
+    const label = fraction === 0 ? `${formatPerplexity(DATA.goldenPerplexity)} gold` : fraction === 1 ? `≥ ${formatPerplexity(DATA.unigramPerplexity)}` : formatPerplexity(perplexityAtSeverity(fraction));
+    parts.push(`<line x1="${margin.left}" x2="${width - margin.right}" y1="${y}" y2="${y}" stroke="var(--border)" stroke-width="1"/>`);
+    parts.push(`<text x="${margin.left - 4}" y="${y + 3}" font-size="10" fill="var(--text-secondary)" text-anchor="end">${label}</text>`);
+  }
+  parts.push(`<text x="${margin.left - 4}" y="${yOf(NON_FINITE_ROW) + 3}" font-size="10" fill="var(--text-secondary)" text-anchor="end">non-finite</text>`);
+
+  for (const bit of [31, 23, 15, 7, 0]) {
+    parts.push(`<text x="${xOfBit(bit)}" y="${height - margin.bottom + 14}" font-size="10" fill="var(--text-secondary)" text-anchor="middle">${bit}</text>`);
+  }
+  parts.push(`<text x="${margin.left + plotWidth / 2}" y="${height - 2}" font-size="10" fill="var(--text-secondary)" text-anchor="middle">bit index (PPL on a log scale)</text>`);
+
+  // Stuck-at 1 solid with filled markers, stuck-at 0 dashed with hollow ones.
+  // Lines only join adjacent recorded bits, so gaps stay visible.
+  for (let channel = 0; channel < CHANNEL_COUNT; channel++) {
+    for (const stuckAt of [1, 0]) {
+      const color = CHANNEL_LINE_COLORS[channel];
+      const dash = stuckAt === 0 ? ` stroke-dasharray="4 3"` : "";
+      for (const bit of BITS_DESCENDING) {
+        const run = runsByChannel[channel].get(`${bit},${stuckAt}`);
+        if (!run) continue;
+        const next = bit > 0 ? runsByChannel[channel].get(`${bit - 1},${stuckAt}`) : undefined;
+        if (next) {
+          parts.push(`<line x1="${xOfBit(bit)}" y1="${yOfRun(run)}" x2="${xOfBit(bit - 1)}" y2="${yOfRun(next)}" stroke="${color}" stroke-width="2"${dash}/>`);
+        }
+        const fill = stuckAt === 1 ? color : "var(--surface-raised)";
+        parts.push(`<circle cx="${xOfBit(bit)}" cy="${yOfRun(run)}" r="3.5" fill="${fill}" stroke="${color}" stroke-width="1.5"><title>${CHANNEL_NAMES[channel]}, ${describeRun(run)}</title></circle>`);
+      }
+    }
+  }
+
+  const legend = CHANNEL_NAMES.map((name, channel) =>
+    `<span><svg width="12" height="12"><circle cx="6" cy="6" r="4" fill="${CHANNEL_LINE_COLORS[channel]}"/></svg> ${name}</span>`).join("");
+  return `<svg width="${width}" height="${height}">${parts.join("")}</svg>
+    <div class="legend">${legend}<span>solid, filled: stuck at 1</span><span>dashed, hollow: stuck at 0</span></div>`;
+}
+
+/** Every run of the pinned PE as a table: one row per bit, one column per channel and stuck value. */
+function renderPinnedTable(runsByChannel) {
+  const header = `<tr><th>bit</th>${CHANNEL_NAMES.map((name) => `<th colspan="2">${name}</th>`).join("")}</tr>`
+    + `<tr><th></th>${CHANNEL_NAMES.map(() => "<th>s0</th><th>s1</th>").join("")}</tr>`;
+  const rows = BITS_DESCENDING.map((bit) => {
+    const cells = runsByChannel.flatMap((runs) => [0, 1].map((stuckAt) => {
+      const run = runs.get(`${bit},${stuckAt}`);
+      if (!run) return `<td class="missing">–</td>`;
+      return `<td class="${run.outcome === "masked" ? "masked" : ""}" title="${OUTCOMES[run.outcome]}">${formatPerplexity(run.score)}</td>`;
+    }));
+    return `<tr class="${state.bits.has(bit) ? "selected-bit" : ""}"><td>${bit}</td>${cells.join("")}</tr>`;
+  });
+  return `<div class="table-scroll"><table>${header}${rows.join("")}</table></div>`;
+}
+
+function renderPinned() {
+  const container = document.getElementById("pinned");
+  if (!state.pinned) {
+    container.innerHTML = `<h2>No PE pinned</h2><div class="secondary">Click a pixel to see all of its runs across bits. Esc unpins.</div>`;
+    return;
+  }
+  const { row, col } = state.pinned;
+  const runsByChannel = pinnedRuns(row, col);
+  container.innerHTML = `<h2>PE row ${row}, column ${col} <button id="unpin" style="float:right">Unpin</button></h2>`
+    + renderProfileChart(runsByChannel)
+    + `<div class="secondary" style="margin-top:8px">Perplexity per run. Selected bits are highlighted, masked runs dimmed.</div>`
+    + renderPinnedTable(runsByChannel);
+  document.getElementById("unpin").addEventListener("click", () => update(() => { state.pinned = null; }));
+}
+
+// ---------------------------------------------------------------------------
+// Controls
+
+function bitCoverage(bit) {
+  const recorded = RUNS.filter((run) => run.bit === bit).length;
+  return recorded / (2 * CHANNEL_COUNT * NROWS * NCOLS);
+}
+
+function buildControls() {
+  document.getElementById("bit-groups").innerHTML = BIT_GROUPS.map((group) => `
+    <div class="bit-group">
+      <span class="bit-group-name">${group.name}</span>
+      <div class="button-row">${group.bits.map((bit) => {
+        const coverage = bitCoverage(bit);
+        return `<button class="bit-button" data-bit="${bit}" title="bit ${bit}: ${(coverage * 100).toFixed(1)}% of runs recorded">${bit}<span class="bit-coverage"><span style="width:${coverage * 100}%"></span></span></button>`;
+      }).join("")}</div>
+    </div>`).join("");
+
+  document.getElementById("channel-controls").innerHTML = [
+    `<button data-channel="composite">Composite</button>`,
+    ...CHANNEL_NAMES.map((name, channel) => `<button data-channel="${channel}">${name}</button>`),
+  ].join("");
+
+  document.getElementById("value-control").innerHTML = Object.entries(VALUE_KINDS)
+    .map(([key, kind]) => `<option value="${key}">${kind.label}</option>`).join("");
+}
+
+/** Reflect the state in the controls. */
+function syncControls() {
+  for (const button of document.querySelectorAll("[data-bit]")) {
+    button.setAttribute("aria-pressed", state.bits.has(Number(button.dataset.bit)));
+  }
+  for (const button of document.querySelectorAll("[data-stuck-at]")) {
+    button.setAttribute("aria-pressed", state.stuckAtValues.includes(Number(button.dataset.stuckAt)));
+  }
+  for (const button of document.querySelectorAll("[data-channel]")) {
+    button.setAttribute("aria-pressed", button.dataset.channel === String(state.channelView));
+  }
+  document.getElementById("split-control").checked = state.split;
+  document.getElementById("value-control").value = state.valueKind;
+  document.getElementById("colormap-control").value = state.colormap;
+  document.getElementById("colormap-control").disabled = state.channelView === "composite";
+}
+
+function clickBit(event, bit) {
+  if (event.shiftKey) {
+    state.bits = new Set(range(state.bitAnchor, bit));
+  } else if (event.ctrlKey || event.metaKey) {
+    if (state.bits.has(bit)) state.bits.delete(bit);
+    else state.bits.add(bit);
+    state.bitAnchor = bit;
+  } else {
+    state.bits = new Set([bit]);
+    state.bitAnchor = bit;
+  }
+}
+
+function bindControls() {
+  document.getElementById("bit-groups").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-bit]");
+    if (button) update(() => clickBit(event, Number(button.dataset.bit)));
+  });
+  for (const button of document.querySelectorAll("[data-bit-preset]")) {
+    button.addEventListener("click", () => update(() => {
+      const preset = button.dataset.bitPreset;
+      state.bits = new Set(preset === "all" ? BITS_DESCENDING : BIT_GROUPS.find((group) => group.name === preset).bits);
+    }));
+  }
+  for (const button of document.querySelectorAll("[data-stuck-at]")) {
+    button.addEventListener("click", () => update(() => {
+      const value = Number(button.dataset.stuckAt);
+      state.stuckAtValues = state.stuckAtValues.includes(value)
+        ? state.stuckAtValues.filter((other) => other !== value)
+        : [...state.stuckAtValues, value].sort();
+    }));
+  }
+  document.getElementById("channel-controls").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-channel]");
+    if (!button) return;
+    update(() => { state.channelView = button.dataset.channel === "composite" ? "composite" : Number(button.dataset.channel); });
+  });
+  document.getElementById("split-control").addEventListener("change", (event) => update(() => { state.split = event.target.checked; }));
+  document.getElementById("value-control").addEventListener("change", (event) => update(() => { state.valueKind = event.target.value; }));
+  document.getElementById("colormap-control").addEventListener("change", (event) => update(() => { state.colormap = event.target.value; }));
+
+  // Pixel hover and click, delegated to the grid container since the grids
+  // are redrawn on every change.
+  const grids = document.getElementById("grids");
+  grids.addEventListener("mousemove", (event) => {
+    const hit = event.target.closest(".hit");
+    if (!hit) return hideTooltip();
+    const stuckAtValues = hit.closest("svg").dataset.stuckAt.split(",").filter((part) => part !== "").map(Number);
+    showTooltip(event, Number(hit.dataset.row), Number(hit.dataset.col), stuckAtValues);
+  });
+  grids.addEventListener("mouseleave", hideTooltip);
+  grids.addEventListener("click", (event) => {
+    const hit = event.target.closest(".hit");
+    if (!hit) return;
+    const row = Number(hit.dataset.row);
+    const col = Number(hit.dataset.col);
+    const alreadyPinned = state.pinned && state.pinned.row === row && state.pinned.col === col;
+    update(() => { state.pinned = alreadyPinned ? null : { row, col }; });
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.target.tagName === "SELECT" || event.target.tagName === "INPUT") return;
+    if (event.key === "Escape") update(() => { state.pinned = null; });
+    // The bits are laid out from 31 on the left to 0 on the right, so → moves
+    // to a lower bit. With several bits selected, step from the highest one.
+    const direction = { ArrowRight: -1, ArrowLeft: 1 }[event.key];
+    if (direction === undefined) return;
+    event.preventDefault();
+    const current = Math.max(...state.bits, 0);
+    const next = Math.min(DATA.dtypeBits - 1, Math.max(0, current + direction));
+    update(() => { state.bits = new Set([next]); state.bitAnchor = next; });
+  });
+
+  window.addEventListener("hashchange", () => {
+    if (location.hash.slice(1) === stateToHash()) return;
+    loadStateFromHash();
+    render();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Top level
+
+/** Apply `change` to the state and redraw. */
+function update(change) {
+  change();
+  hideTooltip();
+  history.replaceState(null, "", `#${stateToHash()}`);
+  render();
+}
+
+function render() {
+  syncControls();
+  renderGrids();
+  renderLegend();
+  renderPinned();
+}
+
+function renderHeader() {
+  document.getElementById("title").textContent = `${DATA.model} on a ${NROWS}×${NCOLS} array: register fault images`;
+  const imagePixelCount = CHANNEL_COUNT * NROWS * NCOLS;
+  const completeImages = BITS_DESCENDING.flatMap((bit) => [1, 0].map((stuckAt) => ({ bit, stuckAt })))
+    .filter(({ bit, stuckAt }) => RUNS.filter((run) => run.bit === bit && run.stuckAt === stuckAt).length === imagePixelCount)
+    .map(({ bit, stuckAt }) => `b${bit} s${stuckAt}`);
+  document.getElementById("summary").textContent = `${RUNS.length} runs. `
+    + `Golden PPL ${DATA.goldenPerplexity}, unigram PPL ${DATA.unigramPerplexity}. `
+    + `Complete images: ${completeImages.length === 0 ? "none" : completeImages.join(", ")}.`;
+  document.getElementById("sources").innerHTML = DATA.sources
+    .map((source) => `<li>${source.path}: ${source.runs} runs, ${source.newRuns} new</li>`).join("");
+}
+
+loadStateFromHash();
+renderHeader();
+buildControls();
+bindControls();
+render();
+</script>
+</body>
+</html>
