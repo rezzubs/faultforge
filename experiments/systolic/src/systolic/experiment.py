@@ -4,6 +4,7 @@ See `systolic` for a general overview.
 """
 
 lazy import logging
+lazy import os
 lazy from collections.abc import Sequence
 lazy from pathlib import Path
 lazy from typing import Any, Literal, final, override
@@ -25,7 +26,12 @@ lazy from faultforge.io import AnyPath, is_compressed, open_text
 lazy from faultforge.loading import ModelBundle
 lazy from faultforge.metric import GoldenCache, Metric
 lazy from faultforge.progress import Progress, stage
-lazy from systolic._rust import ArrayConfig, Fault
+lazy from systolic._rust import (
+    ArrayConfig,
+    Fault,
+    PeRegisterKind,
+    StuckAtKind,
+)
 lazy from systolic.array import Array
 lazy from systolic.evaluator import Evaluator
 lazy from systolic.fault import RegisterFaults
@@ -263,13 +269,26 @@ class SystolicFaultInjection[R](Experiment):
         self._golden_score_unsaved = False
 
     def _draw_fault(self) -> tuple[int, Fault]:
-        try:
-            fault_id = next(self._picker)
-        except StopIteration:
-            raise RuntimeError(
-                "Expected a fault id to be available but the picker is exhausted"
-            ) from None
-        return fault_id, self._fault_config.fault_from_id(fault_id, self._array)
+        # TEMPORARY: records one spatial image (bit index + stuck value) in
+        # full instead of drawing uniformly. The image is chosen with the
+        # `SYSTOLIC_IMAGE_BIT` and `SYSTOLIC_IMAGE_STUCK_AT` (0 or 1)
+        # environment variables. Ids already in `self._runs` are skipped, so a
+        # copy of an existing result file only records the missing pixels.
+        # Raises once the image is complete; `run_loop` still saves.
+        recorded_ids = {run.fault_id for run in self._runs}
+        for fault_id in self._image_fault_ids():
+            if fault_id not in recorded_ids:
+                return fault_id, self._fault_config.fault_from_id(fault_id, self._array)
+        raise RuntimeError("Image complete: every fault id of the image is recorded")
+
+    def _image_fault_ids(self) -> list[int]:
+        """The fault ids of the image selected by the environment variables."""
+        return image_fault_ids(
+            int(os.environ["SYSTOLIC_IMAGE_BIT"]),
+            int(os.environ["SYSTOLIC_IMAGE_STUCK_AT"]),
+            self._fault_config,
+            self._array,
+        )
 
     def _infer(self, fault: Fault | None) -> R:
         """Run inference over the dataset with `fault` in the array.
@@ -312,6 +331,44 @@ class SystolicFaultInjection[R](Experiment):
         self._runs.append(
             RunResult(fault_id=fault_id, score=self._reliability_metric.score(result))
         )
+
+
+def image_fault_ids(
+    bit_index: int,
+    stuck_at_value: int,
+    fault_config: RegisterFaults,
+    array: ArrayConfig,
+) -> list[int]:
+    """TEMPORARY: the fault ids of one spatial image, one channel at a time.
+
+    An image is a bit index plus a stuck value. Channel order is weight,
+    activation, accumulator. Within a channel the PEs are in id order.
+    """
+    assert 0 <= bit_index < 32, bit_index
+    assert stuck_at_value in (0, 1), stuck_at_value
+    stuck_at = StuckAtKind.One if stuck_at_value == 1 else StuckAtKind.Zero
+    channel_order = [
+        PeRegisterKind.Weight,
+        PeRegisterKind.Activation,
+        PeRegisterKind.Accumulator,
+    ]
+
+    channels: list[list[int]] = [[] for _ in channel_order]
+    for fault_id in range(fault_config.radix(array)):
+        fault = fault_config.fault_from_id(fault_id, array)
+        assert isinstance(fault, Fault.Register), fault
+        if fault.bit_index != bit_index or fault.stuck_at != stuck_at:
+            continue
+        channel_index = next(
+            index
+            for index, register in enumerate(channel_order)
+            if register == fault.register
+        )
+        channels[channel_index].append(fault_id)
+
+    ids = [fault_id for channel in channels for fault_id in channel]
+    assert len(ids) == array.nrows * array.ncols * len(fault_config.registers), len(ids)
+    return ids
 
 
 @final
