@@ -1,7 +1,8 @@
-"""TEMPORARY: keep the Slurm queue fed with GPT-2 16x16 spatial image recordings.
+"""TEMPORARY: keep the Slurm queue fed with 16x16 spatial image recordings.
 
 An image is one bit index plus one stuck value. Each image gets one result file,
-a copy of the uniformly sampled `BASE_RESULT`, so its existing runs are reused.
+a copy of the model's uniformly sampled base result, so its existing runs are
+reused.
 The `_draw_fault` override in the systolic experiment then records the image's
 missing fault ids, one channel at a time, and raises once the image is complete.
 
@@ -12,7 +13,10 @@ complete image is done (its job shows as FAILED because of the raise), an
 incomplete one is resubmitted if the job hit the time limit or a node failure
 and resumes from its autosaved `--output`. Exits once every job has finished.
 
-    uv run --all-packages scripts/sweep_systolic_images.py --target 8
+    uv run --all-packages scripts/sweep_systolic_images.py --model gpt2 --target 8
+
+Each model has its own result directory and log. Sweeps of different models
+can run at the same time, `--target` then caps their jobs together.
 
 Use `--status` to see how many pixels each image has and `--dry-run` to see the
 `sbatch` commands without submitting anything. Restarting is safe: images whose
@@ -37,10 +41,8 @@ from systolic.fault import RegisterFaults
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = Path("~/Documents/systolic").expanduser()
-BASE_RESULT = DATA_ROOT / "results" / "gpt2-16x16.json.zst"
-RESULTS_DIR = DATA_ROOT / "results" / "images"
+RESULTS_ROOT = DATA_ROOT / "results"
 LOGS_DIR = DATA_ROOT / "logs"
-SWEEP_LOG = LOGS_DIR / "sweep-images.log"
 
 ARRAY = ArrayConfig(16, 16, 32)
 FAULT_CONFIG = RegisterFaults()
@@ -75,15 +77,12 @@ JOB_WRAPPER: list[str] = [
     "--command",
 ]
 
-# Must match `BASE_RESULT`'s fingerprint, except `--batch-size`, which isn't
-# part of it. 8 reproduces the original run's 71 batches.
+# Together with the model's `--model` and `--model-revision`, must match the
+# base result's fingerprint, except `--batch-size`, which isn't part of it. 8 is
+# what every base result was recorded with, for GPT-2 it gives 71 batches.
 RECORD_ARGS: list[str] = [
     "--dataset",
     "wikitext",
-    "--model",
-    "openai-community/gpt2",
-    "--model-revision",
-    "607a30d783dfa663caf39e06633721c8d4cfcd7e",
     "--sequence-length",
     "1024",
     "--stride",
@@ -122,13 +121,52 @@ logger = logging.getLogger("sweep")
 
 
 @dataclass(frozen=True)
+class Model:
+    """A model to record images of, and where its results live."""
+
+    # Prefixes the image's file and job names, e.g. "gpt2-16x16".
+    name: str
+    hub_id: str
+    revision: str
+    base_result: Path
+    results_dir: Path
+
+    @property
+    def sweep_log(self) -> Path:
+        return LOGS_DIR / f"sweep-images-{self.name}.log"
+
+
+# Keyed by the `--model` choice. `check_base_result` makes sure each base
+# result was recorded with the same hub id and revision.
+MODELS: dict[str, Model] = {
+    "gpt2": Model(
+        name="gpt2-16x16",
+        hub_id="openai-community/gpt2",
+        revision="607a30d783dfa663caf39e06633721c8d4cfcd7e",
+        base_result=RESULTS_ROOT / "gpt2-16x16.json.zst",
+        # NOTE: not in a subdirectory like the other models, because its images
+        # were recorded before the sweep supported more than one model.
+        results_dir=RESULTS_ROOT / "images",
+    ),
+    "smollm": Model(
+        name="SmolLM2-360M-16x16",
+        hub_id="HuggingFaceTB/SmolLM2-360M",
+        revision="f8027fd0eaeea54caa13c31d31b9fdc459c38b49",
+        base_result=RESULTS_ROOT / "SmolLM2-360M-16x16.json.zst",
+        results_dir=RESULTS_ROOT / "images" / "SmolLM2-360M-16x16",
+    ),
+}
+
+
+@dataclass(frozen=True)
 class Image:
+    model: Model
     bit_index: int
     stuck_at_value: int
 
     @property
     def name(self) -> str:
-        return f"gpt2-16x16-b{self.bit_index}-s{self.stuck_at_value}"
+        return f"{self.model.name}-b{self.bit_index}-s{self.stuck_at_value}"
 
     @property
     def job_name(self) -> str:
@@ -136,7 +174,7 @@ class Image:
 
     @property
     def output_path(self) -> Path:
-        return RESULTS_DIR / f"{self.name}.json.zst"
+        return self.model.results_dir / f"{self.name}.json.zst"
 
 
 @cache
@@ -144,13 +182,26 @@ def fault_ids(image: Image) -> list[int]:
     return image_fault_ids(image.bit_index, image.stuck_at_value, FAULT_CONFIG, ARRAY)
 
 
+def check_base_result(model: Model) -> None:
+    """Raise if `model.base_result` wasn't recorded with `model`'s weights."""
+    bundle_scalars = (
+        SavedResult.load(model.base_result).fingerprint.children["bundle"][0].scalars
+    )
+    recorded = (bundle_scalars["model"], bundle_scalars["model_revision"])
+    if recorded != (model.hub_id, model.revision):
+        raise ValueError(
+            f"{model.base_result} was recorded with {recorded}, "
+            f"expected {(model.hub_id, model.revision)}"
+        )
+
+
 def missing_ids(image: Image) -> list[int] | None:
     """The image's fault ids without a result, `None` if checking failed.
 
-    An image without a result file yet is checked against `BASE_RESULT`, which
-    its file starts as.
+    An image without a result file yet is checked against its model's base
+    result, which its file starts as.
     """
-    path = image.output_path if image.output_path.exists() else BASE_RESULT
+    path = image.output_path if image.output_path.exists() else image.model.base_result
     try:
         recorded_ids = {run.fault_id for run in SavedResult.load(path).runs}
     except Exception:
@@ -186,6 +237,10 @@ def record_command(image: Image) -> list[str]:
         str(REPO_ROOT),
         "systolic",
         "record",
+        "--model",
+        image.model.hub_id,
+        "--model-revision",
+        image.model.revision,
         *RECORD_ARGS,
         "--output",
         str(image.output_path),
@@ -254,8 +309,8 @@ def job_states(job_ids: list[str]) -> dict[str, str] | None:
 def submit(image: Image) -> str | None:
     """Submit a job for the image and return its id, `None` on failure."""
     if not image.output_path.exists():
-        shutil.copyfile(BASE_RESULT, image.output_path)
-        logger.info(f"Copied {BASE_RESULT} to {image.output_path}")
+        shutil.copyfile(image.model.base_result, image.output_path)
+        logger.info(f"Copied {image.model.base_result} to {image.output_path}")
     result = subprocess.run(
         sbatch_command(image), check=False, capture_output=True, text=True
     )
@@ -370,6 +425,12 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
+        "--model",
+        choices=sorted(MODELS),
+        required=True,
+        help="The model to record images of.",
+    )
+    parser.add_argument(
         "--target",
         type=int,
         help="Keep at least this many sweep jobs pending or running.",
@@ -413,8 +474,10 @@ def main() -> None:
     assert sorted(BITS) == list(range(32)), BITS
     if any(not 0 <= bit < 32 for bit in bits):
         parser.error("Bit indices must be in 0..31")
+    model = MODELS[args.model]
+    check_base_result(model)
     images = [
-        Image(bit_index, stuck_at_value)
+        Image(model, bit_index, stuck_at_value)
         for bit_index in bits
         for stuck_at_value in STUCK_AT_VALUES
     ]
@@ -436,21 +499,21 @@ def main() -> None:
     if args.target is None or args.target < 1:
         parser.error("--target must be a positive integer")
 
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    model.results_dir.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     # Only the sweep itself logs to the file, so `--status` and friends don't
     # clutter it.
-    log_file = logging.FileHandler(SWEEP_LOG)
+    log_file = logging.FileHandler(model.sweep_log)
     log_file.setFormatter(log_format)
     logging.getLogger().addHandler(log_file)
-    logger.info(f"Logging to {SWEEP_LOG}")
+    logger.info(f"Logging to {model.sweep_log}")
 
     # NOTE: log crashes too, so the file explains why a background sweep
     # stopped.
     try:
         logger.info(f"Syncing the environment in {REPO_ROOT}")
         subprocess.run(["uv", "sync", "--all-packages"], cwd=REPO_ROOT, check=True)
-        logger.info(f"{len(images)} images, target {args.target}")
+        logger.info(f"{model.name}: {len(images)} images, target {args.target}")
         run(images, args.target, args.interval)
     except KeyboardInterrupt:
         logger.info("Interrupted")
